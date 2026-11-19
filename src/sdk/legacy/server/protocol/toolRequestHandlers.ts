@@ -53,6 +53,11 @@ import { withInboundProjectAdmission } from './projectAdmission.js';
 import { withProviderRequestProgress } from './requestProviderProgress.js';
 import { bindOwnedCatalogConnections, bindOwnedNotificationAuthorization } from './resourceSubscriptions.js';
 
+interface AcquireOptions {
+  upstream?: boolean;
+  only?: string;
+}
+
 export function registerToolHandlers(
   outboundConns: LegacyOutboundConnections,
   inboundConn: InboundConnection,
@@ -62,12 +67,19 @@ export function registerToolHandlers(
     withInboundProjectAdmission(inboundConn, work);
   const sessionId = getRequestSession(inboundConn);
   const lazy = lazyLoadingOrchestrator?.isEnabled() ?? false;
-  const acquire = async (cursor?: string, signal?: AbortSignal, { upstream = true } = {}) => {
+  const acquire = async (cursor?: string, signal?: AbortSignal, { upstream = true, only }: AcquireOptions = {}) => {
     const resolved = lazy
       ? resolveLazyCapabilityVisibility(outboundConns, inboundConn, getRequestSession(inboundConn))
       : resolveCapabilityVisibility(outboundConns, inboundConn, getRequestSession(inboundConn), 'tools');
     // Lazy discovery lists only gateway tools, so it must not wait on upstream enumeration.
-    const visibility = upstream ? resolved : { ...resolved, serverCandidates: new Map<string, string>() };
+    let visibility = upstream ? resolved : { ...resolved, serverCandidates: new Map<string, string>() };
+    // agent-config: tools/call enumerates only the owning server; unknown owner keeps all servers
+    if (only && upstream) {
+      const narrowed = new Map(
+        [...visibility.serverCandidates].filter(([key, server]) => server === only || key === only),
+      );
+      if (narrowed.size) visibility = { ...visibility, serverCandidates: narrowed };
+    }
     attachCatalogCursorOwner(visibility, inboundConn.context);
     const provider = InternalCapabilitiesProvider.getInstance();
     await provider.initialize();
@@ -196,6 +208,11 @@ export function registerToolHandlers(
             typeof args.cursor === 'string';
           const { snapshot, visibility, provider, serverConfigs } = await acquire(undefined, extra?.signal, {
             upstream: !toolListContinuation,
+            // agent-config: `<server>_1mcp_<tool>` (non-lazy) -> only that server
+            only:
+              !lazy && request.params.name.includes(MCP_URI_SEPARATOR)
+                ? request.params.name.slice(0, request.params.name.indexOf(MCP_URI_SEPARATOR))
+                : undefined,
           });
           phase = 'routing';
           const resolved = snapshot.resolve('tools', request.params.name);
