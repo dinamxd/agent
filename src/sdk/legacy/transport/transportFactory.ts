@@ -175,6 +175,33 @@ function withTransportEnvSubstitution(validatedTransport: ValidatedTransport): V
 }
 
 /**
+ * agent-config: a server with a static `Authorization` header and no `oauth` block never starts OAuth
+ * (no discovery, no authorizeUpstream, no credential-store access).
+ */
+function hasStaticAuthorization(validatedTransport: ValidatedTransport): boolean {
+  return (
+    !validatedTransport.oauth &&
+    Object.keys(validatedTransport.headers ?? {}).some((key) => key.toLowerCase() === 'authorization')
+  );
+}
+
+/**
+ * agent-config: plain fetch for static-token servers. With `optionalStreamAs405` a 401 on GET (optional event
+ * stream) and DELETE becomes 405, as some servers answer 401 there even with a valid token; a 401 on POST is
+ * returned unchanged (ordinary authorization error).
+ */
+function createStaticAuthFetch(optionalStreamAs405: boolean): typeof fetch {
+  return async (input, init) => {
+    const response = await fetch(input, init);
+    if (!optionalStreamAs405 || response.status !== 401) return response;
+    const method = String(init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    if (method !== 'GET' && method !== 'DELETE') return response;
+    await response.body?.cancel();
+    return new Response(null, { status: 405, statusText: 'Method Not Allowed' });
+  };
+}
+
+/**
  * Creates SSE transport with OAuth provider
  */
 function createSSETransport(name: string, validatedTransport: ValidatedTransport): AuthProviderTransport {
@@ -190,25 +217,26 @@ function createSSETransport(name: string, validatedTransport: ValidatedTransport
     },
   };
 
-  const oauthProvider = createOAuthProvider(name, validatedTransport);
-  const oauthFetch = createCoordinatedOAuthFetch(
-    oauthProvider,
-    !usesModernClient(validatedTransport),
-    validatedTransport.url,
-  );
+  const staticAuth = hasStaticAuthorization(validatedTransport); // agent-config: static Authorization bypasses OAuth
+  const oauthProvider = staticAuth ? undefined : createOAuthProvider(name, validatedTransport);
+  const oauthFetch = oauthProvider
+    ? createCoordinatedOAuthFetch(oauthProvider, !usesModernClient(validatedTransport), validatedTransport.url)
+    : createStaticAuthFetch(false);
   let transport: AuthProviderTransport;
   sseOptions.fetch = createSseWireLimitedFetch(oauthFetch, () => transport);
 
   const Transport = usesModernClient(validatedTransport) ? ModernSSEClientTransport : SSEClientTransport;
   transport = new Transport(new URL(validatedTransport.url), sseOptions as never) as AuthProviderTransport;
   registerSseWireLimitOwner(transport, oauthFetch);
-  transport.oauthProvider = oauthProvider;
-  bindCoordinatedOAuthTransport(
-    transport,
-    oauthProvider,
-    !usesModernClient(validatedTransport),
-    validatedTransport.url,
-  );
+  if (oauthProvider) {
+    transport.oauthProvider = oauthProvider;
+    bindCoordinatedOAuthTransport(
+      transport,
+      oauthProvider,
+      !usesModernClient(validatedTransport),
+      validatedTransport.url,
+    );
+  }
 
   return transport;
 }
@@ -237,12 +265,11 @@ function createHTTPTransport(
     },
   };
 
-  const oauthProvider = createOAuthProvider(name, validatedTransport);
-  const oauthFetch = createCoordinatedOAuthFetch(
-    oauthProvider,
-    !usesModernClient(validatedTransport),
-    validatedTransport.url,
-  );
+  const staticAuth = hasStaticAuthorization(validatedTransport); // agent-config: static Authorization bypasses OAuth
+  const oauthProvider = staticAuth ? undefined : createOAuthProvider(name, validatedTransport);
+  const oauthFetch = oauthProvider
+    ? createCoordinatedOAuthFetch(oauthProvider, !usesModernClient(validatedTransport), validatedTransport.url)
+    : createStaticAuthFetch(true);
   let transport: AuthProviderTransport;
   httpOptions.fetch = createSseWireLimitedFetch(oauthFetch, () => transport);
 
@@ -251,13 +278,15 @@ function createHTTPTransport(
     : StreamableHTTPClientTransport;
   transport = new Transport(new URL(validatedTransport.url), httpOptions as never) as AuthProviderTransport;
   registerSseWireLimitOwner(transport, oauthFetch);
-  transport.oauthProvider = oauthProvider;
-  bindCoordinatedOAuthTransport(
-    transport,
-    oauthProvider,
-    !usesModernClient(validatedTransport),
-    validatedTransport.url,
-  );
+  if (oauthProvider) {
+    transport.oauthProvider = oauthProvider;
+    bindCoordinatedOAuthTransport(
+      transport,
+      oauthProvider,
+      !usesModernClient(validatedTransport),
+      validatedTransport.url,
+    );
+  }
 
   return transport;
 }
