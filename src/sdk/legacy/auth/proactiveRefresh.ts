@@ -13,7 +13,7 @@
 import type { SDKOAuthClientProvider } from './sdkOAuthClientProvider.js';
 
 /** Starts a refresh through the coordinator (`authorizeUpstream`), supplied by `coordinatedOAuth.ts`. */
-export type StartRefresh = () => Promise<unknown>;
+export type StartRefresh = (trigger: 'proactive' | 'expired') => Promise<unknown>;
 
 export const REFRESH_AHEAD_ENV = 'ONE_MCP_OAUTH_REFRESH_AHEAD_SECONDS';
 export const DEFAULT_REFRESH_AHEAD_SECONDS = 3600;
@@ -74,7 +74,7 @@ export function refreshAhead(provider: SDKOAuthClientProvider, start: StartRefre
     const plan = refreshPlan(provider);
     if (plan.state === 'ahead' || plan.state === 'expired') {
       if (!state.inFlight && Date.now() >= state.retryAfter) {
-        state.inFlight = start()
+        state.inFlight = start(plan.state === 'expired' ? 'expired' : 'proactive')
           .then(
             () => {
               state.retryAfter = 0;

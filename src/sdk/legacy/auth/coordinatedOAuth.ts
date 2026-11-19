@@ -15,8 +15,9 @@ import {
 } from '@modelcontextprotocol/sdk/client/auth.js';
 import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
+// agent-config: proactive refresh and refresh diagnostics
 import { refreshAhead } from './proactiveRefresh.js';
-// agent-config: proactive refresh
+import { withRefreshTrigger } from './refreshDiagnostics.js';
 import type { SDKOAuthClientProvider } from './sdkOAuthClientProvider.js';
 
 interface AuthorizationOptions {
@@ -66,7 +67,9 @@ export function createCoordinatedOAuthFetch(
     }
     const original = input;
     // agent-config: start an ahead-of-expiry refresh through the same coordinator; never blocks this request.
-    refreshAhead(provider, () => authorizeUpstream(provider, legacy, { serverUrl }));
+    refreshAhead(provider, (trigger) =>
+      withRefreshTrigger(trigger, () => authorizeUpstream(provider, legacy, { serverUrl })),
+    );
     const send = () => {
       const headers = new Headers(init?.headers);
       const token = provider.tokens()?.access_token;
@@ -105,12 +108,15 @@ export function createCoordinatedOAuthFetch(
       }
       const scope = legacy ? challenge.scope : computeScopeUnion(provider.tokens()?.scope, challenge.scope);
       init?.signal?.throwIfAborted();
-      const authorization = authorizeUpstream(provider, legacy, {
-        serverUrl,
-        resourceMetadataUrl: challenge.resourceMetadataUrl,
-        scope,
-        forceReauthorization: !legacy && stepUp && isStrictScopeSuperset(scope, provider.tokens()?.scope),
-      });
+      // agent-config: label the refresh trigger for oauth.refresh.* diagnostics
+      const authorization = withRefreshTrigger(response.status === 401 ? '401' : 'other', () =>
+        authorizeUpstream(provider, legacy, {
+          serverUrl,
+          resourceMetadataUrl: challenge.resourceMetadataUrl,
+          scope,
+          forceReauthorization: !legacy && stepUp && isStrictScopeSuperset(scope, provider.tokens()?.scope),
+        }),
+      );
       const result = await waitForAuthorization(authorization, init?.signal);
       init?.signal?.throwIfAborted();
       if (result !== 'AUTHORIZED') throw authorizationRequired(legacy);

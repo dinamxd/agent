@@ -31,6 +31,16 @@ import {
   OpenIdProviderDiscoveryMetadataSchema,
 } from '@src/sdk/legacy/shared/auth.js';
 
+// agent-config: refresh diagnostics
+import {
+  currentRefreshTrigger,
+  noteEndpointError,
+  noteTokenResponse,
+  type RefreshDiagnostic,
+  refreshFinished,
+  refreshStarted,
+} from './refreshDiagnostics.js';
+
 export interface OAuthClientConfig {
   clientId?: string;
   clientSecret?: string;
@@ -87,6 +97,7 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
     credential?: { generation: string; revision: number };
     discoveryIssuer?: string;
     diagnostic?: string;
+    refreshDiagnostic?: RefreshDiagnostic; // agent-config
     requestVersion?: number;
     responses: Record<'token' | 'registration' | 'discovery', Map<string, OAuthResponseTicket>>;
   }>();
@@ -211,7 +222,7 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
       },
     });
     this.fetch = async (input, init) => {
-      const response = await endpointFetch(input, init);
+      const response = await this.observeRefreshFetch(endpointFetch, input, init); // agent-config: diagnostics
       if (new URLSearchParams(String(init?.body ?? '')).get('grant_type') !== 'refresh_token' || response.ok)
         return response;
       const error = (await response.clone().json()) as { error?: string };
@@ -232,12 +243,14 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
   ): Promise<'AUTHORIZED' | 'REDIRECT'> {
     await this.migration;
     this.shutdownSignal.signal.throwIfAborted();
+    let refreshDiagnostic: RefreshDiagnostic | undefined; // agent-config: set for an owned refresh flight
     const run = () =>
       this.operations.run(
         {
           failed: false,
           managed: true,
           responses: { token: new Map(), registration: new Map(), discovery: new Map() },
+          refreshDiagnostic,
         },
         async () => {
           const result = await operation();
@@ -261,7 +274,10 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
     let flight = authorizations.get(key);
     const joined = flight !== undefined;
     if (!flight) {
+      const trigger = currentRefreshTrigger(); // agent-config: refresh diagnostics
+      refreshDiagnostic = this.refreshExpected(intent) ? refreshStarted(this.serverName, trigger) : undefined;
       flight = { promise: this.untilShutdown(this.serializeAuthorization(run)), intent };
+      if (refreshDiagnostic) this.observeRefreshFlight(flight.promise, trigger, refreshDiagnostic);
       authorizations.set(key, flight);
       const owned = flight;
       void flight.promise
@@ -448,7 +464,9 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
   async saveTokens(tokens: OAuthTokens, ctx?: { issuer: string }): Promise<void> {
     try {
       await this.saveValidatedTokens(tokens, ctx);
+      this.noteRefreshSave(true); // agent-config: diagnostics
     } catch (error) {
+      this.noteRefreshSave(false); // agent-config: diagnostics
       const operation = this.operations.getStore();
       if (operation) operation.failed = true;
       throw error;
@@ -456,19 +474,27 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
   }
 
   private async saveValidatedTokens(tokens: OAuthTokens, ctx?: { issuer: string }): Promise<void> {
+    this.noteRefreshCheck('operation'); // agent-config: names the check that rejects a refresh response
     this.assertOperation();
+    this.noteRefreshCheck('issuer'); // agent-config
     this.checkIssuer(ctx);
+    this.noteRefreshCheck('generation'); // agent-config
     const record = this.requireCurrent();
     const stamped = tokens as OAuthTokens & { issuer?: string };
+    this.noteRefreshCheck('issuer'); // agent-config
     if (stamped.issuer && stamped.issuer !== record.authority.issuer) throw oauthAuthorityError();
+    this.noteRefreshCheck('schema'); // agent-config
     const parsed = OAuthTokensSchema.parse(tokens);
+    this.noteRefreshCheck('scope'); // agent-config
     if (this.config.scopes && parsed.scope?.split(' ').some((scope) => !this.config.scopes!.includes(scope)))
       throw oauthAuthorityError();
+    this.noteRefreshCheck('response_ticket'); // agent-config
     const responseKey = this.responseDigest(parsed);
     const ticket = this.responseMap('token').get(responseKey);
     this.responseMap('token').delete(responseKey);
     if (!ticket || ticket.ambiguous || ticket.generation !== record.generation) this.rejectOperation();
     const expectedRevision = ticket.revision;
+    this.noteRefreshCheck('revision'); // agent-config
     this.record = await this.sessionRepository.updateBound(
       this.slot!,
       record.generation,
@@ -507,6 +533,63 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
     const operation = this.operations.getStore();
     if (operation) operation.credential = { generation: this.record.generation, revision: this.record.revision };
     // In-flight work retains its old revision and cannot publish into this generation.
+  }
+
+  /** agent-config: a refresh is attempted by the SDK whenever a refresh token is stored and no consent is forced. */
+  private refreshExpected(intent: AuthorizationIntent): boolean {
+    try {
+      return !intent.forceReauthorization && !!this.tokens()?.refresh_token;
+    } catch {
+      return false;
+    }
+  }
+
+  /** agent-config: logs `oauth.refresh.succeeded|failed` for the flight this process owns. */
+  private observeRefreshFlight(
+    flight: Promise<AuthorizationOutcome>,
+    trigger: ReturnType<typeof currentRefreshTrigger>,
+    diagnostic: RefreshDiagnostic,
+  ): void {
+    void flight.then(
+      (outcome) => refreshFinished(this.serverName, trigger, diagnostic, { result: outcome.result }),
+      (error: unknown) => refreshFinished(this.serverName, trigger, diagnostic, { error }),
+    );
+  }
+
+  /** agent-config: records token endpoint facts for refresh requests; behaviour is unchanged. */
+  private async observeRefreshFetch(
+    endpointFetch: typeof fetch,
+    input: Parameters<typeof fetch>[0],
+    init: Parameters<typeof fetch>[1],
+  ): Promise<Response> {
+    const refresh = new URLSearchParams(String(init?.body ?? '')).get('grant_type') === 'refresh_token';
+    const diagnostic = refresh ? this.operations.getStore()?.refreshDiagnostic : undefined;
+    if (!diagnostic) return endpointFetch(input, init);
+    let response: Response;
+    try {
+      response = await endpointFetch(input, init);
+    } catch (error) {
+      noteEndpointError(diagnostic, error);
+      throw error;
+    }
+    await noteTokenResponse(diagnostic, response);
+    return response;
+  }
+
+  /** agent-config: names the response check that is about to run (only for a received refresh response). */
+  private noteRefreshCheck(check: string): void {
+    const diagnostic = this.operations.getStore()?.refreshDiagnostic;
+    if (diagnostic?.tokenRequest && !diagnostic.stage) diagnostic.check = check;
+  }
+
+  /** agent-config: marks a refresh response as stored or rejected by the response checks. */
+  private noteRefreshSave(saved: boolean): void {
+    const diagnostic = this.operations.getStore()?.refreshDiagnostic;
+    if (!diagnostic?.tokenRequest || diagnostic.stage) return;
+    if (saved) {
+      diagnostic.saved = true;
+      diagnostic.check = undefined;
+    } else diagnostic.stage = 'response_validation';
   }
 
   credentialSnapshot(): { generation: string; revision: number } | undefined {

@@ -14,12 +14,15 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Writable } from 'node:stream';
 
 import { StreamableHTTPClientTransport as LegacyTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 import { oauthDigest } from '@src/auth/oauthAuthority.js';
+import logger from '@src/logger/logger.js';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import winston from 'winston';
 
 import { authorizeUpstream, createCoordinatedOAuthFetch } from './coordinatedOAuth.js';
 import { PROACTIVE_RETRY_DELAY_MS, REFRESH_AHEAD_ENV, refreshPlan } from './proactiveRefresh.js';
@@ -629,5 +632,183 @@ for (const legacy of [false, true])
       await f.transport().send(ping(1));
       await new Promise((resolve) => setTimeout(resolve, 200));
       expect(f.refreshRequests()).toHaveLength(0);
+    });
+  });
+
+function captureLog() {
+  const entries: Array<Record<string, unknown>> = [];
+  const level = logger.level;
+  const transport = new winston.transports.Stream({
+    stream: new Writable({
+      objectMode: true,
+      write(entry: Record<string, unknown>, _encoding, callback) {
+        entries.push(entry);
+        callback();
+      },
+    }),
+  });
+  logger.clear();
+  logger.level = 'info';
+  logger.add(transport);
+  cleanups.push(() => {
+    logger.clear();
+    logger.level = level;
+  });
+  const refresh = () =>
+    entries
+      .filter((entry) => String(entry.message).startsWith('oauth.refresh.'))
+      .map((entry): Record<string, unknown> => ({
+        event: String(entry.message),
+        ...(JSON.parse(String(entry.details)) as Record<string, unknown>),
+      }));
+  return { entries, refresh };
+}
+
+function expectNoSecrets(log: ReturnType<typeof captureLog>, f: Awaited<ReturnType<typeof hydraFixture>>) {
+  const text = JSON.stringify(log.entries);
+  expect(f.issuedValues.length).toBeGreaterThan(3);
+  for (const value of f.issuedValues) expect(text).not.toContain(value);
+  expect(text).not.toContain('hydra-access-');
+  expect(text).not.toContain('hydra-refresh-');
+  expect(text).not.toContain('hydra-code-');
+}
+
+for (const legacy of [false, true])
+  describe(`${legacy ? 'legacy' : 'modern'} refresh diagnostics (agent-config)`, () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('logs one started/succeeded pair for parallel 401s and never logs token values', async () => {
+      const log = captureLog();
+      const f = await hydraFixture(legacy);
+      await f.login();
+      f.expireAccessTokens();
+      const a = f.transport();
+      const b = f.transport(f.create());
+      await Promise.all([1, 2, 3, 4, 5, 6].map((id) => (id % 2 ? a : b).send(ping(id))));
+      await vi.waitFor(() => expect(log.refresh()).toHaveLength(2));
+      expect(log.refresh()).toEqual([
+        { event: 'oauth.refresh.started', serverName: 'vkusvill-like', trigger: '401' },
+        expect.objectContaining({
+          event: 'oauth.refresh.succeeded',
+          serverName: 'vkusvill-like',
+          trigger: '401',
+          rotated: true,
+          expiresInSeconds: 86400,
+        }),
+      ]);
+      expect(log.entries.find((entry) => entry.message === 'oauth.refresh.started')?.level).toBe('info');
+      expectNoSecrets(log, f);
+    });
+
+    it('logs invalid_grant as a token endpoint rejection that requires login', async () => {
+      const log = captureLog();
+      const f = await hydraFixture(legacy);
+      await f.login();
+      f.expireAccessTokens();
+      for (const [, token] of f.refreshTokens) token.used = true;
+      await expect(f.transport().send(ping(1))).rejects.toThrow();
+      await vi.waitFor(() => expect(log.refresh()).toHaveLength(2));
+      expect(log.refresh()[1]).toEqual(
+        expect.objectContaining({
+          event: 'oauth.refresh.failed',
+          serverName: 'vkusvill-like',
+          trigger: '401',
+          stage: 'token_endpoint',
+          httpStatus: 400,
+          oauthError: 'invalid_grant',
+          loginRequired: true,
+        }),
+      );
+      expectNoSecrets(log, f);
+    });
+
+    it('logs a non-standard provider rejection with its HTTP status', async () => {
+      const log = captureLog();
+      const f = await hydraFixture(legacy);
+      await f.login();
+      f.expireAccessTokens();
+      for (const [, token] of f.refreshTokens) token.used = true;
+      f.behavior.reuseError = { status: 401, error: 'token_inactive' };
+      await expect(f.transport().send(ping(1))).rejects.toThrow();
+      await vi.waitFor(() => expect(log.refresh()).toHaveLength(2));
+      expect(log.refresh()[1]).toEqual(
+        expect.objectContaining({
+          event: 'oauth.refresh.failed',
+          stage: 'token_endpoint',
+          httpStatus: 401,
+          oauthError: 'server_error',
+          loginRequired: false,
+        }),
+      );
+    });
+
+    it('logs a dropped connection as a network failure', async () => {
+      const log = captureLog();
+      const f = await hydraFixture(legacy);
+      await f.login();
+      f.expireAccessTokens();
+      f.behavior.dropBeforeProcessing = 1;
+      await expect(f.transport().send(ping(1))).rejects.toThrow();
+      await vi.waitFor(() => expect(log.refresh()).toHaveLength(2));
+      expect(log.refresh()[1]).toEqual(
+        expect.objectContaining({
+          event: 'oauth.refresh.failed',
+          stage: 'network',
+          reason: 'network_failure',
+          loginRequired: false,
+        }),
+      );
+      expectNoSecrets(log, f);
+    });
+
+    it('names the internal check that rejected a received refresh response', async () => {
+      const log = captureLog();
+      const f = await hydraFixture(legacy);
+      await f.login();
+      f.expireAccessTokens();
+      // A scope outside the configured list is refused by the provider (protective check, unchanged).
+      f.behavior.responseScope = 'catalog.search offline_access openid';
+      await expect(f.transport().send(ping(1))).rejects.toThrow();
+      await vi.waitFor(() => expect(log.refresh()).toHaveLength(2));
+      expect(log.refresh()[1]).toEqual(
+        expect.objectContaining({
+          event: 'oauth.refresh.failed',
+          stage: 'response_validation',
+          check: 'scope',
+          httpStatus: 200,
+          loginRequired: false,
+        }),
+      );
+      expectNoSecrets(log, f);
+    });
+
+    it('labels proactive and expired triggers', async () => {
+      const log = captureLog();
+      const f = await hydraFixture(legacy);
+      await f.login();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + 86_400_000 - 600_000);
+      await f.transport().send(ping(1));
+      await vi.waitFor(() => expect(log.refresh()).toHaveLength(2));
+      expect(log.refresh().map((entry) => [entry.event, entry.trigger])).toEqual([
+        ['oauth.refresh.started', 'proactive'],
+        ['oauth.refresh.succeeded', 'proactive'],
+      ]);
+      vi.setSystemTime(Date.now() + 2 * 86_400_000);
+      f.expireAccessTokens();
+      await f.transport().send(ping(2));
+      await vi.waitFor(() => expect(log.refresh()).toHaveLength(4));
+      expect(
+        log
+          .refresh()
+          .slice(2)
+          .map((entry) => [entry.event, entry.trigger]),
+      ).toEqual([
+        ['oauth.refresh.started', 'expired'],
+        ['oauth.refresh.succeeded', 'expired'],
+      ]);
+      expectNoSecrets(log, f);
     });
   });
