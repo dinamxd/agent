@@ -15,6 +15,8 @@ import {
 } from '@modelcontextprotocol/sdk/client/auth.js';
 import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
+import { refreshAhead } from './proactiveRefresh.js';
+// agent-config: proactive refresh
 import type { SDKOAuthClientProvider } from './sdkOAuthClientProvider.js';
 
 interface AuthorizationOptions {
@@ -63,6 +65,8 @@ export function createCoordinatedOAuthFetch(
       };
     }
     const original = input;
+    // agent-config: start an ahead-of-expiry refresh through the same coordinator; never blocks this request.
+    refreshAhead(provider, () => authorizeUpstream(provider, legacy, { serverUrl }));
     const send = () => {
       const headers = new Headers(init?.headers);
       const token = provider.tokens()?.access_token;

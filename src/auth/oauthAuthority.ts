@@ -44,6 +44,10 @@ export const BoundClientSessionSchema = z.object({
   revision: z.number().int().nonnegative(),
   clientInfo: z.string().optional(),
   tokens: z.string().optional(),
+  // agent-config: when the stored tokens expire; valid only while `revision` matches the record revision.
+  tokenExpiry: z
+    .object({ revision: z.number().int().nonnegative(), obtainedAt: z.number(), expiresAt: z.number() })
+    .optional(),
   discovery: z.string(),
   attempts: z.record(z.string(), OAuthAttemptSchema),
   createdAt: z.number(),

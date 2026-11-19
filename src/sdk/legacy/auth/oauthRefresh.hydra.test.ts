@@ -19,9 +19,10 @@ import { StreamableHTTPClientTransport as LegacyTransport } from '@modelcontextp
 
 import { oauthDigest } from '@src/auth/oauthAuthority.js';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { authorizeUpstream, createCoordinatedOAuthFetch } from './coordinatedOAuth.js';
+import { PROACTIVE_RETRY_DELAY_MS, REFRESH_AHEAD_ENV, refreshPlan } from './proactiveRefresh.js';
 import { type OAuthClientConfig, SDKOAuthClientProvider } from './sdkOAuthClientProvider.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -518,5 +519,115 @@ for (const legacy of [false, true])
       await f.transport().send(ping(1));
       expect(f.refreshRequests()).toHaveLength(1);
       expect(f.storedTokens()?.scope).toBe('offline_access catalog.search');
+    });
+  });
+
+for (const legacy of [false, true])
+  describe(`${legacy ? 'legacy' : 'modern'} proactive refresh (agent-config)`, () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      delete process.env[REFRESH_AHEAD_ENV];
+    });
+
+    const DAY = 86_400_000;
+    const settle = (f: Awaited<ReturnType<typeof hydraFixture>>, count: number) =>
+      vi.waitFor(
+        () => {
+          expect(f.refreshRequests()).toHaveLength(count);
+          expect(f.refreshRequests().every((request) => request.outcome !== 'pending')).toBe(true);
+        },
+        { timeout: 15_000, interval: 20 },
+      );
+
+    it('refreshes on the next request once less than the threshold remains, without delaying it', async () => {
+      const f = await hydraFixture(legacy);
+      await f.login();
+      const before = f.storedTokens()!;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + DAY - 30 * 60_000);
+      expect(refreshPlan(f.provider).state).toBe('ahead');
+      const a = f.transport();
+      await a.send(ping(1));
+      // The request itself went out with the still valid token.
+      expect(f.resourceRequests.at(-1)?.status).toBe(200);
+      await settle(f, 1);
+      await vi.waitFor(() => expect(f.storedTokens()?.refresh_token).not.toBe(before.refresh_token));
+      expect(refreshPlan(f.provider).state).toBe('fresh');
+      await Promise.all([2, 3, 4].map((id) => a.send(ping(id))));
+      expect(f.refreshRequests()).toHaveLength(1);
+      expect([...f.families.values()].every((family) => !family.revoked)).toBe(true);
+    });
+
+    it('does nothing while the token is outside the threshold', async () => {
+      const f = await hydraFixture(legacy);
+      await f.login();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + DAY - 2 * 3_600_000);
+      expect(refreshPlan(f.provider).state).toBe('fresh');
+      await f.transport().send(ping(1));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(f.refreshRequests()).toHaveLength(0);
+    });
+
+    it('keeps tokens after a failed proactive attempt and retries only after the pause', async () => {
+      const f = await hydraFixture(legacy);
+      await f.login();
+      const before = f.storedTokens()!;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + DAY - 30 * 60_000);
+      f.behavior.dropBeforeProcessing = 1;
+      const a = f.transport();
+      await a.send(ping(1));
+      await settle(f, 1);
+      expect(f.refreshRequests()[0].outcome).toBe('dropped');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(f.storedTokens()?.refresh_token).toBe(before.refresh_token);
+      expect(f.provider.getPendingAuthorizationUrl()).toBeUndefined();
+      await a.send(ping(2));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(f.refreshRequests()).toHaveLength(1);
+      vi.setSystemTime(Date.now() + PROACTIVE_RETRY_DELAY_MS + 1_000);
+      await a.send(ping(3));
+      await settle(f, 2);
+      expect(f.refreshRequests()[1].outcome).toBe('issued');
+      await vi.waitFor(() => expect(f.storedTokens()?.refresh_token).not.toBe(before.refresh_token));
+    });
+
+    it('an already expired token refreshes once even with parallel requests', async () => {
+      const f = await hydraFixture(legacy);
+      await f.login();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + DAY + 60_000);
+      f.expireAccessTokens();
+      expect(refreshPlan(f.provider).state).toBe('expired');
+      const a = f.transport();
+      const b = f.transport(f.create());
+      await Promise.all([1, 2, 3, 4, 5, 6].map((id) => (id % 2 ? a : b).send(ping(id))));
+      await settle(f, 1);
+      expect(f.refreshRequests()[0].outcome).toBe('issued');
+      expect([...f.families.values()].every((family) => !family.revoked)).toBe(true);
+    });
+
+    it('refreshes from the timer without any request', async () => {
+      const f = await hydraFixture(legacy);
+      f.behavior.expiresIn = 4;
+      await f.login();
+      // One request arms the timer; the lead is capped at half the lifetime (2 s here).
+      await f.transport().send(ping(1));
+      expect(f.refreshRequests()).toHaveLength(0);
+      await settle(f, 1);
+      expect(f.refreshRequests()[0].outcome).toBe('issued');
+    });
+
+    it('is disabled with the threshold set to 0', async () => {
+      process.env[REFRESH_AHEAD_ENV] = '0';
+      const f = await hydraFixture(legacy);
+      await f.login();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + DAY - 60_000);
+      expect(refreshPlan(f.provider).state).toBe('disabled');
+      await f.transport().send(ping(1));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(f.refreshRequests()).toHaveLength(0);
     });
   });

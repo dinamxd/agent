@@ -477,6 +477,8 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
         if (current.revision !== expectedRevision) throw oauthAuthorityError();
         current.tokens = JSON.stringify(parsed);
         current.revision++;
+        // agent-config: remember the expiry of exactly this revision for proactive refresh.
+        current.tokenExpiry = tokenExpiryFor(parsed.expires_in, current.revision);
       },
       ticket.requestVersion,
     );
@@ -510,6 +512,23 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
   credentialSnapshot(): { generation: string; revision: number } | undefined {
     const record = this.current();
     return record ? { generation: record.generation, revision: record.revision } : undefined;
+  }
+
+  /** agent-config: lifetime of the current stored tokens, if the provider reported `expires_in` for them. */
+  tokenLifetime(): { obtainedAt: number; expiresAt: number } | undefined {
+    try {
+      const record = this.current();
+      const expiry = record?.tokenExpiry;
+      if (!record?.tokens || !expiry || expiry.revision !== record.revision) return undefined;
+      return { obtainedAt: expiry.obtainedAt, expiresAt: expiry.expiresAt };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** agent-config: true once shutdown() was called. */
+  isShutdown(): boolean {
+    return this.shutdownSignal.signal.aborted;
   }
 
   async invalidateRejectedTokens(expected: { generation: string; revision: number } | undefined): Promise<boolean> {
@@ -1027,4 +1046,14 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
     this.fileStorage.shutdown();
     await this.migration.catch(() => undefined);
   }
+}
+
+/** agent-config: absolute expiry for a token response; undefined when the provider did not report a lifetime. */
+function tokenExpiryFor(
+  expiresIn: number | undefined,
+  revision: number,
+): { revision: number; obtainedAt: number; expiresAt: number } | undefined {
+  if (expiresIn === undefined || !Number.isFinite(expiresIn) || expiresIn <= 0) return undefined;
+  const obtainedAt = Date.now();
+  return { revision, obtainedAt, expiresAt: obtainedAt + expiresIn * 1000 };
 }
