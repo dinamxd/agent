@@ -52,6 +52,7 @@ import { withPrivateInteractionConnection } from './privateInteractionConnection
 import { withInboundProjectAdmission } from './projectAdmission.js';
 import { withProviderRequestProgress } from './requestProviderProgress.js';
 import { bindOwnedCatalogConnections, bindOwnedNotificationAuthorization } from './resourceSubscriptions.js';
+import { waitForStartingBackends } from './toolsListReadiness.js';
 
 interface AcquireOptions {
   upstream?: boolean;
@@ -109,6 +110,8 @@ export function registerToolHandlers(
     return { snapshot, visibility: resolved, provider, serverConfigs };
   };
   const server = getLegacyInboundServer(inboundConn);
+  // agent-config: the first tools/list of a session waits (bounded) for backends still starting
+  let firstListPending = true;
   server.setRequestHandler(
     ListToolsRequestSchema,
     withErrorHandling(
@@ -118,6 +121,10 @@ export function registerToolHandlers(
           bindOwnedNotificationAuthorization(outboundConns, inboundConn, () =>
             revalidateLegacyRequestAuthInfo(extra.authInfo),
           );
+        if (firstListPending && !request.params?.cursor) {
+          firstListPending = false;
+          if (!lazy) await waitForStartingBackends(extra?.signal);
+        }
         const { snapshot } = await acquire(request.params?.cursor, extra?.signal, { upstream: !lazy });
         const result = await snapshot.list<Tool>('tools', {
           cursor: request.params?.cursor,
