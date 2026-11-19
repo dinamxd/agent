@@ -5,13 +5,17 @@ import logger from '@src/logger/logger.js';
 import { OneMcpProtocolError } from '@src/sdk/contracts/index.js';
 
 const POST_AUTH_UNAUTHORIZED_MESSAGE = 'Server returned 401 after successful authentication';
+/** agent-config: token refresh failed (chain revoked/expired): the backend needs a new sign-in. */
+export const AUTHORIZATION_REQUIRED_MESSAGE = 'Unauthorized: OAuth authorization required';
 const recoveries = new WeakMap<OutboundConnection, Promise<void>>();
 
 export function isPostAuthUnauthorized(error: unknown): error is OneMcpProtocolError {
   return (
     error instanceof OneMcpProtocolError &&
     error.code === 401 &&
-    (error.message.includes(POST_AUTH_UNAUTHORIZED_MESSAGE) || error.message === 'Gateway transport failure')
+    (error.message.includes(POST_AUTH_UNAUTHORIZED_MESSAGE) ||
+      error.message === AUTHORIZATION_REQUIRED_MESSAGE ||
+      error.message === 'Gateway transport failure')
   );
 }
 

@@ -1,3 +1,5 @@
+import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
+
 import { ClientStatus, type OutboundConnection } from '@src/core/types/client.js';
 import {
   gatewayFailureFromUnknown,
@@ -291,6 +293,43 @@ describe('LegacySdkClientAdapter', () => {
       oauthStartTime: undefined,
       lastError: { message: expect.stringContaining('Server returned 401') },
     });
+  });
+
+  // agent-config: refresh failure (UnauthorizedError) ends in AwaitingOAuth for OAuth backends only
+  it('transitions an UnauthorizedError from a failed refresh to AwaitingOAuth', async () => {
+    const client = createClient();
+    const transport = createOAuthTransport(vi.fn());
+    vi.spyOn(client, 'request').mockRejectedValue(new UnauthorizedError());
+    vi.spyOn(client, 'close').mockResolvedValue(undefined);
+    const adapter = new LegacySdkClientAdapter(client, transport, {
+      recreateHttpTransport: vi.fn().mockReturnValue(createTransport()),
+    });
+    const connection: OutboundConnection = {
+      name: 'oauth-server',
+      adapter,
+      status: ClientStatus.Connected,
+      tags: [],
+      requiresOAuth: true,
+    };
+    bindLegacySdkConnection(adapter, connection);
+    await adapter.request({ id: 'request-7' as never, method: 'tools/list' }).catch(() => undefined);
+    expect(connection.status).toBe(ClientStatus.AwaitingOAuth);
+  });
+
+  it('keeps an UnauthorizedError from a backend without OAuth as a plain failure', async () => {
+    const client = createClient();
+    vi.spyOn(client, 'request').mockRejectedValue(new UnauthorizedError());
+    const adapter = new LegacySdkClientAdapter(client, createTransport(), { recreateHttpTransport: vi.fn() });
+    const connection: OutboundConnection = {
+      name: 'plain',
+      adapter,
+      status: ClientStatus.Connected,
+      tags: [],
+      requiresOAuth: false,
+    };
+    bindLegacySdkConnection(adapter, connection);
+    await adapter.request({ id: 'request-8' as never, method: 'tools/list' }).catch(() => undefined);
+    expect(connection.status).toBe(ClientStatus.Connected);
   });
 
   it('coalesces concurrent terminal 401 recovery', async () => {

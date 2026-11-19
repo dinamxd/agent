@@ -1,6 +1,7 @@
 import {
   Client,
   MissingRequiredClientCapabilityError,
+  UnauthorizedError as ModernUnauthorizedError,
   type NotificationMethod,
   type RequestMethod,
   SdkErrorCode,
@@ -10,6 +11,7 @@ import {
 
 import { randomUUID } from 'node:crypto';
 
+import { AUTHORIZATION_REQUIRED_MESSAGE } from '@src/core/client/postAuthOAuthRecovery.js';
 import { captureJson, SchemaBoundaryError } from '@src/core/validation/schemaPolicy.js';
 import { LegacyOutboundEraAdapter } from '@src/gateway/adapters/legacy/legacyOutboundEraAdapter.js';
 import { ModernOutboundEraAdapter } from '@src/gateway/adapters/modern/modernOutboundEraAdapter.js';
@@ -97,6 +99,8 @@ function toProtocolError(error: unknown): OneMcpProtocolError {
     error.data.status === 401
   )
     return new OneMcpProtocolError(401, error.message);
+  // agent-config: refresh failed / reauthorization required -> same 401 shape as a terminal post-auth 401
+  if (error instanceof ModernUnauthorizedError) return new OneMcpProtocolError(401, AUTHORIZATION_REQUIRED_MESSAGE);
   try {
     return OneMcpProtocolError.fromUnknown(error);
   } catch {

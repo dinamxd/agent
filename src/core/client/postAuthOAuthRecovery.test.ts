@@ -6,7 +6,11 @@ import { OneMcpProtocolError } from '@src/sdk/contracts/index.js';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { executeWithPostAuthOAuthRecovery } from './postAuthOAuthRecovery.js';
+import {
+  AUTHORIZATION_REQUIRED_MESSAGE,
+  executeWithPostAuthOAuthRecovery,
+  isPostAuthUnauthorized,
+} from './postAuthOAuthRecovery.js';
 
 const mockGetStateTracker = vi.hoisted(() => vi.fn());
 
@@ -105,5 +109,12 @@ describe('post-auth OAuth recovery', () => {
     expect(connection.status).toBe(ClientStatus.Connected);
     expect(close).not.toHaveBeenCalled();
     expect(tracker.getServerState('oauth-server')?.state).toBe(LoadingState.Ready);
+  });
+
+  // agent-config: a refresh that cannot be completed (UnauthorizedError) is a sign-in loss as well
+  it('treats "authorization required" (failed refresh) like a terminal post-auth 401', () => {
+    expect(isPostAuthUnauthorized(new OneMcpProtocolError(401, AUTHORIZATION_REQUIRED_MESSAGE))).toBe(true);
+    expect(isPostAuthUnauthorized(new OneMcpProtocolError(401, 'Unauthorized'))).toBe(false);
+    expect(isPostAuthUnauthorized(new OneMcpProtocolError(500, AUTHORIZATION_REQUIRED_MESSAGE))).toBe(false);
   });
 });

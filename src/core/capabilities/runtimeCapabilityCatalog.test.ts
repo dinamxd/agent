@@ -1,6 +1,7 @@
 import { createMockOutboundConnection } from '@test/unit-utils/MockFactories.js';
 
-import type { OutboundConnections } from '@src/core/types/index.js';
+import { AUTHORIZATION_REQUIRED_MESSAGE } from '@src/core/client/postAuthOAuthRecovery.js';
+import { ClientStatus, type OutboundConnections } from '@src/core/types/index.js';
 import { schemaBoundary, SchemaBoundaryError } from '@src/core/validation/schemaBoundary.js';
 import { observeProductRuntimeConfiguration } from '@src/productTelemetry/index.js';
 import { ErrorCode, type JsonValue, OneMcpProtocolError } from '@src/sdk/contracts/index.js';
@@ -47,6 +48,24 @@ function fixture(
 }
 
 describe('runtime capability catalog', () => {
+  // agent-config: a listing that fails with "authorization required" moves the backend to awaiting_oauth
+  it('marks a backend awaiting_oauth when its listing needs a new sign-in, keeping healthy siblings', async () => {
+    const needsLogin = fixture('needs_login', () => {
+      throw new OneMcpProtocolError(401, AUTHORIZATION_REQUIRED_MESSAGE);
+    });
+    (needsLogin.adapter as unknown as { close: () => Promise<void> }).close = async () => undefined;
+    const healthy = fixture('healthy');
+    const snapshot = await acquireRuntimeCapabilityCatalog(
+      new Map([
+        ['needs_login', needsLogin],
+        ['healthy', healthy],
+      ]),
+    );
+    expect(needsLogin.status).toBe(ClientStatus.AwaitingOAuth);
+    expect(healthy.status).toBe(ClientStatus.Connected);
+    expect(snapshot.resolve('tools', 'healthy_1mcp_echo')).toBeDefined();
+  });
+
   it('observes only the admitted enabled external tool count, excluding internal tools', async () => {
     vi.mocked(observeProductRuntimeConfiguration).mockClear();
     const connection = fixture('private_backend', () => ({

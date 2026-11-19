@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { requestLegacyAdapter } from '@src/core/client/legacyAdapterRequest.js';
+import { recoverPostAuthUnauthorized } from '@src/core/client/postAuthOAuthRecovery.js';
 import { isSourceToolDisabled } from '@src/core/server/disabledTools.js';
 import { parseTemplateConnectionKey } from '@src/core/server/templateIdentity.js';
 import { applySourceToolDescription } from '@src/core/server/toolDescriptionOverrides.js';
@@ -436,6 +437,8 @@ async function collectRuntimeCapabilityCatalog(
               return;
             }
             provider.error = error;
+            // agent-config: a backend whose sign-in is gone becomes awaiting_oauth instead of staying "connected"
+            await recoverPostAuthUnauthorized(server, connection, error).catch(() => undefined);
             // Retain every captured page, but never replay the failed or looping continuation.
             const lastPage = [...provider.pages.values()].at(-1);
             if (lastPage) lastPage.nextCursor = undefined;

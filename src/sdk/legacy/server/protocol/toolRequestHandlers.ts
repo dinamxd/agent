@@ -53,6 +53,7 @@ import { withInboundProjectAdmission } from './projectAdmission.js';
 import { withProviderRequestProgress } from './requestProviderProgress.js';
 import { bindOwnedCatalogConnections, bindOwnedNotificationAuthorization } from './resourceSubscriptions.js';
 import { waitForStartingBackends } from './toolsListReadiness.js';
+import { unauthorizedToolError, visibleServerNames, withRememberedTools } from './unauthorizedBackend.js';
 
 interface AcquireOptions {
   upstream?: boolean;
@@ -136,8 +137,16 @@ export function registerToolHandlers(
             ...(inboundConn.canonicalSchemaProjection ? {} : { project: projectLegacyTool }),
           },
         });
+        // agent-config: keep remembered tools of servers that await sign-in
+        const listedTools = lazy
+          ? result.items
+          : withRememberedTools(
+              result.items,
+              visibleServerNames(outboundConns, inboundConn),
+              result.nextCursor === undefined,
+            );
         const listed = {
-          tools: result.items,
+          tools: listedTools,
           ...(result.nextCursor === undefined ? {} : { nextCursor: result.nextCursor }),
           ...(result._meta === undefined ? {} : { _meta: result._meta }),
         };
@@ -243,6 +252,9 @@ export function registerToolHandlers(
               }));
               return structuredToolResult({ error });
             }
+            // agent-config: a server awaiting sign-in answers with a link instead of "Unknown tool"
+            const unauthorized = unauthorizedToolError(request.params.name, Object.keys(serverConfigs));
+            if (unauthorized) throw unauthorized;
             throw new Error(`Unknown tool: ${request.params.name}`);
           }
           diagnosticRoute = {

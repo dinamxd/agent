@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
 
+// agent-config: a failed refresh surfaces as UnauthorizedError and must also end in awaiting_oauth
+import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
+
 import { LoadingState } from '@src/core/loading/loadingStateTracker.js';
 import { McpLoadingManager } from '@src/core/loading/mcpLoadingManager.js';
 import { ClientStatus, type OutboundConnection } from '@src/core/types/client.js';
@@ -195,6 +198,9 @@ export class LegacySdkClientAdapter implements LegacySdkAdapter {
     } catch (error) {
       if (isPostAuthUnauthorized(error)) {
         await this.recoverPostAuthUnauthorized(requestClient, error);
+      } else if (error instanceof UnauthorizedError && this.handles.connection?.requiresOAuth) {
+        // agent-config: token refresh failed (revoked/expired chain): same recovery as a terminal 401
+        await this.recoverPostAuthUnauthorized(requestClient, error as unknown as StreamableHTTPError);
       }
       throw error;
     }
