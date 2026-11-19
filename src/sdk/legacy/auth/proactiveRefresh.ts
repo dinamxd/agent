@@ -33,6 +33,34 @@ interface ProactiveState {
 }
 
 const states = new WeakMap<SDKOAuthClientProvider, ProactiveState>();
+/**
+ * Pause shared by all providers of one credential generation (several transports of the same server share it),
+ * so N providers cannot each start a proactive attempt per pause. Bounded; oldest entries are dropped.
+ */
+const sharedRetryAfter = new Map<string, number>();
+
+function generationOf(provider: SDKOAuthClientProvider): string | undefined {
+  try {
+    return provider.credentialSnapshot()?.generation;
+  } catch {
+    return undefined;
+  }
+}
+
+function retryAfterOf(provider: SDKOAuthClientProvider, state: ProactiveState): number {
+  const generation = generationOf(provider);
+  return Math.max(state.retryAfter, generation ? (sharedRetryAfter.get(generation) ?? 0) : 0);
+}
+
+function setRetryAfter(provider: SDKOAuthClientProvider, state: ProactiveState, value: number): void {
+  state.retryAfter = value;
+  const generation = generationOf(provider);
+  if (!generation) return;
+  sharedRetryAfter.delete(generation);
+  if (value === 0) return;
+  if (sharedRetryAfter.size >= 128) sharedRetryAfter.delete(sharedRetryAfter.keys().next().value!);
+  sharedRetryAfter.set(generation, value);
+}
 
 export function refreshAheadMs(env: Record<string, string | undefined> = process.env): number {
   const raw = env[REFRESH_AHEAD_ENV];
@@ -73,19 +101,26 @@ export function refreshAhead(provider: SDKOAuthClientProvider, start: StartRefre
     const state = stateOf(provider);
     const plan = refreshPlan(provider);
     if (plan.state === 'ahead' || plan.state === 'expired') {
-      if (!state.inFlight && Date.now() >= state.retryAfter) {
+      if (!state.inFlight && Date.now() >= retryAfterOf(provider, state)) {
+        // Every launch reserves a full pause up front; it is lifted only once the plan is no longer due.
+        setRetryAfter(provider, state, Date.now() + PROACTIVE_RETRY_DELAY_MS);
         state.inFlight = start(plan.state === 'expired' ? 'expired' : 'proactive')
           .then(
-            () => {
-              state.retryAfter = 0;
-            },
-            () => {
-              // Credentials are left to the coordinator; only the next proactive attempt is delayed.
-              state.retryAfter = Date.now() + PROACTIVE_RETRY_DELAY_MS;
-            },
+            () => undefined,
+            () => undefined, // Credentials are left to the coordinator.
           )
           .finally(() => {
             state.inFlight = undefined;
+            // Success that did not move the expiry (joined foreign flight, same expires_in, REDIRECT with tokens
+            // kept, ...) is treated like a failure: the next proactive attempt waits for the pause.
+            let due = true;
+            try {
+              const after = refreshPlan(provider).state;
+              due = after === 'ahead' || after === 'expired';
+            } catch {
+              due = true;
+            }
+            setRetryAfter(provider, state, due ? Date.now() + PROACTIVE_RETRY_DELAY_MS : 0);
             armTimer(provider, start);
           });
       }
@@ -109,7 +144,7 @@ function armTimer(provider: SDKOAuthClientProvider, start: StartRefresh): void {
     const plan = refreshPlan(provider);
     if (!('refreshAt' in plan)) return;
     const now = Date.now();
-    const due = Math.max(plan.refreshAt, state.retryAfter, now);
+    const due = Math.max(plan.refreshAt, retryAfterOf(provider, state), now);
     const at = Math.min(due, now + MAX_TIMER_DELAY_MS);
     if (state.timer && state.timerAt !== undefined && state.timerAt <= at) return;
     if (state.timer) clearTimeout(state.timer);
