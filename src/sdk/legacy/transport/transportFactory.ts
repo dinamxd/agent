@@ -230,10 +230,10 @@ function createHTTPTransport(
   const httpOptions: StreamableHTTPClientTransportOptions = {
     sessionId,
     requestInit: {
-      headers: {
-        ...validatedTransport.headers,
-        'User-Agent': `1MCP/${MCP_SERVER_VERSION}`,
-      },
+      // agent-config: a User-Agent from the server config (any case) overrides the default 1MCP/<version>
+      headers: Object.keys(validatedTransport.headers ?? {}).some((key) => key.toLowerCase() === 'user-agent')
+        ? { ...validatedTransport.headers }
+        : { ...validatedTransport.headers, 'User-Agent': `1MCP/${MCP_SERVER_VERSION}` },
     },
   };
 

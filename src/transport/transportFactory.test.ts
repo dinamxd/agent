@@ -495,6 +495,31 @@ describe('TransportFactory', () => {
       );
     });
 
+    // agent-config: ua override
+    describe('HTTP User-Agent', () => {
+      const headersSentTo = (headers?: Record<string, string>) => {
+        const config = { upstream: { type: 'http', url: 'http://localhost:3002/mcp', headers } } as Record<
+          string,
+          MCPServerParams
+        >;
+        (transportConfigSchema.parse as any).mockReturnValueOnce(config.upstream);
+        vi.mocked(ModernStreamableHTTPClientTransport).mockClear();
+        createTransports(config);
+        return (vi.mocked(ModernStreamableHTTPClientTransport).mock.calls[0][1] as any).requestInit.headers;
+      };
+
+      it('defaults to 1MCP/<version> when the config has no User-Agent', () => {
+        const headers = headersSentTo({ 'X-Custom': 'v' });
+        expect(headers['User-Agent']).toMatch(/^1MCP\/\S+$/);
+        expect(headers['X-Custom']).toBe('v');
+      });
+
+      it.each(['User-Agent', 'user-agent', 'USER-AGENT'])('uses the configured %s instead of the default', (name) => {
+        const headers = headersSentTo({ [name]: 'Mozilla/5.0 X' });
+        expect(headers).toEqual({ [name]: 'Mozilla/5.0 X' });
+      });
+    });
+
     it.each([
       ['stdio', { command: 'node' }, ModernStdioClientTransport],
       ['sse', { url: 'http://localhost:3001/sse' }, ModernSSEClientTransport],
