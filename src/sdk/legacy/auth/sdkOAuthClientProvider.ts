@@ -111,7 +111,12 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
   private readonly discoveryResponses = new Map<string, OAuthResponseTicket>();
   // These tickets are process-local; a random key protects secret-bearing response correlation.
   private readonly responseKey = randomBytes(32);
-  private readonly migration: Promise<void>;
+  private migrationAttempt: Promise<void>;
+  private retryMigration?: () => void; // agent-config: see the constructor
+  private get migration(): Promise<void> {
+    this.retryMigration?.();
+    return this.migrationAttempt;
+  }
   private readonly shutdownSignal = new AbortController();
   private claim?: string;
   readonly fetch: typeof fetch;
@@ -141,19 +146,35 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
     };
     const alreadyReady = this.fileStorage.isReady();
     const observed = alreadyReady ? restore() : null;
-    this.migration = this.fileStorage.ready().then(async () => {
-      const observedGeneration = alreadyReady ? observed : restore();
-      // Quarantine preserves unbound ownership: moving secrets never grants an authority.
-      await this.sessionRepository.quarantine(serverName);
-      if (this.slot && this.context)
-        this.claim = await this.sessionRepository.claimContext(
-          this.slot,
-          this.context,
-          observedGeneration,
-          this.shutdownSignal.signal,
-        );
-    });
-    void this.migration.catch(() => undefined);
+    const migrate = (wasReady: boolean, seen: string | null): Promise<void> => {
+      let storageOpened = false; // agent-config
+      const attempt = this.fileStorage.ready().then(async () => {
+        storageOpened = true; // agent-config
+        const observedGeneration = wasReady ? seen : restore();
+        // Quarantine preserves unbound ownership: moving secrets never grants an authority.
+        await this.sessionRepository.quarantine(serverName);
+        if (this.slot && this.context)
+          this.claim = await this.sessionRepository.claimContext(
+            this.slot,
+            this.context,
+            observedGeneration,
+            this.shutdownSignal.signal,
+          );
+      });
+      // agent-config: a provider created while the credential store was closed (transient keychain failure,
+      // e.g. by a reconnect or background retry) retries from scratch on its next use. Storage enforces the
+      // recovery backoff, so a still-closed store fails fast. A failure after the store opened stays final.
+      attempt.catch(() => {
+        if (storageOpened || this.shutdownSignal.signal.aborted) return;
+        this.retryMigration = () => {
+          if (this.shutdownSignal.signal.aborted) return;
+          this.retryMigration = undefined;
+          this.migrationAttempt = migrate(false, null);
+        };
+      });
+      return attempt;
+    };
+    this.migrationAttempt = migrate(alreadyReady, observed);
     const endpointFetch = createOAuthEndpointFetch({
       resource: this.context?.route.url ?? 'https://invalid.invalid/',
       issuer: this.config.issuer,

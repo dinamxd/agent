@@ -232,3 +232,34 @@ describe('DockerNativeCredentialStore', () => {
     expect(runner).not.toHaveBeenCalled();
   });
 });
+
+// agent-config: sanitized keychain diagnostics for a locked macOS keychain
+describe('DockerNativeCredentialStore keychain diagnostics', () => {
+  it.each([
+    ['User interaction is not allowed. (-25308)\n', -25308, true],
+    [
+      'keychain cannot be accessed because the current session does not allow user interaction. The keychain may be locked; unlock it by running "security -v unlock-keychain ~/Library/Keychains/login.keychain-db" and try again\n',
+      undefined,
+      true,
+    ],
+    ['The user name or passphrase you entered is not correct. (-25293)\n', -25293, false],
+    [`${SECRET} (-1)\n`, -1, false],
+  ])('keeps only the OSStatus and the locked-keychain flag from %j', (stdout, osStatus, interactionNotAllowed) => {
+    const { store } = makeStore(helperResult({ status: 1, stdout }));
+    let caught: unknown;
+    try {
+      store.read(KEY);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(NativeCredentialStoreError);
+    expect(caught).toMatchObject({ code: 'helper_failed', exitStatus: 1, osStatus, interactionNotAllowed });
+    expect(inspect(caught)).not.toContain(SECRET);
+    expect(inspect(caught)).not.toContain('unlock-keychain');
+  });
+
+  it('records no diagnostics from successful output', () => {
+    const { store } = makeStore(credentialResult({ Secret: 'value (-25308)' }));
+    expect(store.read(KEY)).toBe('value (-25308)');
+  });
+});

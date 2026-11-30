@@ -5,6 +5,7 @@ import path from 'node:path';
 
 import type { ExpirableData } from '@src/auth/sessionTypes.js';
 import { AUTH_CONFIG, getGlobalConfigDir } from '@src/constants.js';
+import { writeLocalDiagnostic } from '@src/logger/localDiagnostics.js';
 import logger from '@src/logger/logger.js';
 import { errorFacts } from '@src/observability/privacy/fields.js';
 import {
@@ -102,6 +103,76 @@ interface Activation {
 }
 const activations = new Map<string, Activation>();
 const failedScopes = new Set<string>();
+
+/**
+ * agent-config: transient native-store failures do not latch OAuth storage until restart.
+ *
+ * A helper timeout or refusal (locked keychain while the Mac sleeps, errSecInteractionNotAllowed) used to close the
+ * scope for the life of the process. Now the scope remembers why it closed; if the cause is a transient helper
+ * failure, the next access after `ONE_MCP_CREDENTIAL_RECOVERY_MS` (default 30000, `0` = never, the old behaviour)
+ * re-runs the crash-recovery part of activation in place, under the scope lock and without a new epoch: owner and
+ * epoch checks, roll-forward of a published commit, cleanup of unpublished intents, a readiness read of the store.
+ * Success reopens the scope for every instance (and so every provider) in this process. Integrity failures,
+ * ownership or generation changes and file-mode failures stay closed until restart, as before.
+ */
+export const CREDENTIAL_RECOVERY_ENV = 'ONE_MCP_CREDENTIAL_RECOVERY_MS';
+export const DEFAULT_CREDENTIAL_RECOVERY_MS = 30_000;
+const TRANSIENT_NATIVE_CODES = new Set(['helper_timeout', 'helper_failed', 'helper_unavailable']);
+interface StoreFailureCause {
+  error: string;
+  code: string;
+  osStatus?: number;
+  exitStatus?: number;
+  interactionNotAllowed?: boolean;
+}
+interface ScopeFailure {
+  since: number;
+  nextAttempt: number;
+  attempts: number;
+  recoverable: boolean;
+  cause: StoreFailureCause;
+}
+const scopeFailures = new Map<string, ScopeFailure>();
+/** Bumped on every in-place recovery; instance failure flags from an older generation are stale. */
+const scopeGenerations = new Map<string, number>();
+
+export function credentialRecoveryMs(env: Record<string, string | undefined> = process.env): number {
+  const raw = env[CREDENTIAL_RECOVERY_ENV];
+  if (raw === undefined || raw.trim() === '') return DEFAULT_CREDENTIAL_RECOVERY_MS;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return DEFAULT_CREDENTIAL_RECOVERY_MS;
+  return Math.max(0, value);
+}
+
+const KNOWN_ERRORS = new Set([
+  'NativeCredentialStoreError',
+  'ProtectedRecordStorageError',
+  'StorageLockBusyError',
+  'ZodError',
+  'SyntaxError',
+  'TypeError',
+  'RangeError',
+  'Error',
+]);
+/** Names, codes and numbers only; never messages, helper output, keys or record contents. */
+function storeFailureCause(error: unknown): StoreFailureCause {
+  if (error instanceof NativeCredentialStoreError) {
+    const cause: StoreFailureCause = { error: 'NativeCredentialStoreError', code: error.code };
+    if (error.osStatus !== undefined) cause.osStatus = error.osStatus;
+    if (error.exitStatus !== undefined) cause.exitStatus = error.exitStatus;
+    if (error.interactionNotAllowed) cause.interactionNotAllowed = true;
+    return cause;
+  }
+  const name = error instanceof Error ? error.name : undefined;
+  const code = (error as { code?: unknown } | null)?.code;
+  return {
+    error: name && KNOWN_ERRORS.has(name) ? name : 'other',
+    code: typeof code === 'string' && /^E[A-Z0-9]{1,15}$/.test(code) ? code : 'other',
+  };
+}
+function isTransientCause(cause: StoreFailureCause): boolean {
+  return cause.error === 'NativeCredentialStoreError' && TRANSIENT_NATIVE_CODES.has(cause.code);
+}
 const TransactionSchema = z.object({
   version: z.literal(1),
   writes: z.array(IntentSchema),
@@ -173,6 +244,7 @@ export class ProtectedRecordStorage extends FileStorageService {
   private activation?: Promise<void>;
   private busy = false;
   private failed = false;
+  private failedGeneration = 0; // agent-config: transient failure recovery
   private readonly layout: ProtectedRecordLayout;
   private constructionFailed = false;
   private expirationTimer?: ReturnType<typeof setInterval>;
@@ -224,7 +296,97 @@ export class ProtectedRecordStorage extends FileStorageService {
   }
 
   isReady(): boolean {
-    return this.initialized && !this.failed && !failedScopes.has(this.scope);
+    return this.initialized && !this.isFailed();
+  }
+
+  // agent-config: transient failure recovery
+  private isFailed(): boolean {
+    return (
+      failedScopes.has(this.scope) || (this.failed && this.failedGeneration === (scopeGenerations.get(this.scope) ?? 0))
+    );
+  }
+
+  /** agent-config: every failure path closes the scope here and records a sanitized cause once per outage. */
+  private markFailed(error: unknown): void {
+    this.failed = true;
+    this.failedGeneration = scopeGenerations.get(this.scope) ?? 0;
+    if (failedScopes.has(this.scope)) return;
+    failedScopes.add(this.scope);
+    const cause = storeFailureCause(error);
+    const now = Date.now();
+    const recoverable = this.mode === 'native' && isTransientCause(cause);
+    scopeFailures.set(this.scope, {
+      since: now,
+      nextAttempt: now + credentialRecoveryMs(),
+      attempts: 0,
+      recoverable,
+      cause,
+    });
+    writeLocalDiagnostic('warn', 'oauth.credential-store.failed', {
+      domain: this.layout.domain,
+      mode: this.mode,
+      recoverable: recoverable && credentialRecoveryMs() > 0,
+      retryInMs: recoverable ? credentialRecoveryMs() : undefined,
+      cause,
+    });
+  }
+
+  /**
+   * agent-config: re-run crash recovery in place once the backoff has passed. Synchronous and non-blocking:
+   * a busy scope lock (including one held by the caller) just leaves the scope closed for the next access.
+   */
+  private recoverIfDue(): void {
+    if (!failedScopes.has(this.scope) || !this.initialized || !this.epoch) return;
+    const failure = scopeFailures.get(this.scope);
+    const delay = credentialRecoveryMs();
+    if (!failure?.recoverable || delay === 0 || Date.now() < failure.nextAttempt) return;
+    try {
+      super.withExclusiveLockSync(this.layout.domain, () => {
+        // Claim the attempt only once the lock is ours, so a busy lock retries on the next access.
+        failure.attempts++;
+        failure.nextAttempt = Date.now() + delay;
+        this.recoverInPlace();
+      });
+    } catch (error) {
+      if (error instanceof StorageLockBusyError) return;
+      const cause = storeFailureCause(error);
+      // Ownership, generation or integrity problems found while recovering are not transient.
+      if (error instanceof StorageEpochError || !isTransientCause(cause)) failure.recoverable = false;
+      writeLocalDiagnostic('warn', 'oauth.credential-store.recovery-failed', {
+        domain: this.layout.domain,
+        mode: this.mode,
+        attempts: failure.attempts,
+        recoverable: failure.recoverable,
+        retryInMs: failure.recoverable ? delay : undefined,
+        cause,
+      });
+      return;
+    }
+    failedScopes.delete(this.scope);
+    scopeFailures.delete(this.scope);
+    scopeGenerations.set(this.scope, (scopeGenerations.get(this.scope) ?? 0) + 1);
+    this.failed = false;
+    writeLocalDiagnostic('info', 'oauth.credential-store.recovered', {
+      domain: this.layout.domain,
+      mode: this.mode,
+      attempts: failure.attempts,
+      downMs: Date.now() - failure.since,
+      cause: failure.cause,
+    });
+  }
+
+  /** agent-config: the crash-recovery part of initialize(), keeping this process's epoch and inventory. */
+  private recoverInPlace(): void {
+    this.assertOwner();
+    const state = this.state();
+    if (!state || state.epoch !== this.epoch || state.mode !== this.mode)
+      throw new StorageEpochError('OAuth storage is not ready or its backend changed. Restart the runtime.');
+    // A published commit only rolls forward; an unpublished one was already reported failed and is discarded.
+    this.recoverTransaction();
+    if (this.mode === 'native') {
+      this.native.read(`https://oauth.1mcp.invalid/${this.scope}/readiness`);
+      this.recoverIntents();
+    }
   }
 
   private get native(): NativeCredentialStore {
@@ -235,6 +397,7 @@ export class ProtectedRecordStorage extends FileStorageService {
   ready(): Promise<void> {
     if (this.activation)
       return this.activation.then(() => {
+        this.recoverIfDue(); // agent-config: transient failure recovery
         if (!this.isReady()) throw new ProtectedRecordStorageError();
       });
     const existing = activations.get(this.getActivationKey());
@@ -260,8 +423,7 @@ export class ProtectedRecordStorage extends FileStorageService {
       super.withExclusiveLockSync(this.layout.domain, () => this.safe(() => this.initialize()));
       this.activation = Promise.resolve();
     } catch (error) {
-      this.failed = true;
-      failedScopes.add(this.scope);
+      this.markFailed(error); // agent-config: transient failure recovery
       this.activation = Promise.reject(error);
       void this.activation.catch(() => undefined);
     }
@@ -281,8 +443,7 @@ export class ProtectedRecordStorage extends FileStorageService {
         return super.withExclusiveLock(this.layout.domain, () => this.safe(() => this.initialize()));
       })
       .catch((error) => {
-        this.failed = true;
-        failedScopes.add(this.scope);
+        this.markFailed(error); // agent-config: transient failure recovery
         throw error;
       });
     return this.activation;
@@ -301,6 +462,7 @@ export class ProtectedRecordStorage extends FileStorageService {
     this.failed = false;
     this.verifiedCategories.clear();
     failedScopes.delete(this.scope);
+    scopeFailures.delete(this.scope); // agent-config: transient failure recovery
     const previous = this.state();
     // A committed mutation is always completed before changing its generation or storage mode.
     this.recoverTransaction();
@@ -397,8 +559,7 @@ export class ProtectedRecordStorage extends FileStorageService {
       } catch (error) {
         if (transaction.deletes.size)
           logger.error('fileStorageService.failed.to.delete.data.for.391c9b0b', { error: this.logSafeError(error) });
-        this.failed = true;
-        failedScopes.add(this.scope);
+        this.markFailed(error); // agent-config: transient failure recovery
         throw error;
       }
       return;
@@ -412,8 +573,7 @@ export class ProtectedRecordStorage extends FileStorageService {
       this.atomic(this.meta('transaction', 'commit'), manifest);
       this.finishTransaction(manifest);
     } catch (error) {
-      this.failed = true;
-      failedScopes.add(this.scope);
+      this.markFailed(error); // agent-config: transient failure recovery
       throw error;
     }
   }
@@ -1077,11 +1237,11 @@ export class ProtectedRecordStorage extends FileStorageService {
   }
 
   private assertEpoch(): void {
+    this.recoverIfDue(); // agent-config: transient failure recovery
     this.assertOwner();
     const state = this.state();
     if (
-      this.failed ||
-      failedScopes.has(this.scope) ||
+      this.isFailed() ||
       this.readJson(this.meta('transaction', 'commit')) !== null ||
       this.readJson(this.meta('file-transaction', 'commit')) !== null
     )
@@ -1163,10 +1323,7 @@ export class ProtectedRecordStorage extends FileStorageService {
       if (error instanceof StorageLockBusyError)
         throw new StorageBusyError('OAuth storage is busy. Retry the request after the current transaction completes.');
       if (error instanceof StorageEpochError || error instanceof StorageBusyError) throw error;
-      if (this.mode === 'native') {
-        this.failed = true;
-        failedScopes.add(this.scope);
-      }
+      if (this.mode === 'native') this.markFailed(error); // agent-config: transient failure recovery
       if (error instanceof ProtectedRecordStorageError || error instanceof NativeCredentialStoreError) throw error;
       throw new ProtectedRecordStorageError();
     }

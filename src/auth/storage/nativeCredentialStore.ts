@@ -42,10 +42,34 @@ const ERROR_MESSAGES: Record<NativeCredentialStoreErrorCode, string> = {
 
 /** Contains no raw helper output, input, key, secret, or original error cause. */
 export class NativeCredentialStoreError extends Error {
+  // agent-config: sanitized diagnostics of a failed helper call (numbers and a flag only, never helper text)
+  exitStatus?: number;
+  osStatus?: number;
+  interactionNotAllowed?: boolean;
+
   constructor(public readonly code: NativeCredentialStoreErrorCode) {
     super(ERROR_MESSAGES[code]);
     this.name = 'NativeCredentialStoreError';
   }
+}
+
+/**
+ * agent-config: classify a failed helper answer for logs. Only called for a nonzero exit, when stdout carries
+ * the helper's error text (credentials are printed only on success). Keeps the macOS OSStatus number and
+ * whether the keychain refused because the session cannot show UI (locked keychain, errSecInteractionNotAllowed
+ * -25308); drops everything else.
+ */
+function helperFailure(result: NativeCredentialHelperResult): NativeCredentialStoreError {
+  const error = new NativeCredentialStoreError('helper_failed');
+  if (typeof result.status === 'number') error.exitStatus = result.status;
+  const text = result.stdout.slice(0, 1024);
+  const status = /\((-?\d{1,6})\)\s*$/.exec(text.trim());
+  if (status) error.osStatus = Number(status[1]);
+  error.interactionNotAllowed =
+    error.osStatus === -25308 ||
+    text.includes('does not allow user interaction') ||
+    text.startsWith('User interaction is not allowed');
+  return error;
 }
 
 export interface NativeCredentialHelperResult {
@@ -156,7 +180,7 @@ export class DockerNativeCredentialStore implements NativeCredentialStore {
     if (result.status === 1 && result.stdout.trim() === CREDENTIALS_NOT_FOUND && result.stderr === '') {
       if (action !== 'store') return null;
     }
-    if (result.status !== 0) throw new NativeCredentialStoreError('helper_failed');
+    if (result.status !== 0) throw helperFailure(result); // agent-config: sanitized keychain diagnostics
     if (result.stderr !== '') throw new NativeCredentialStoreError('helper_failed');
     if (action !== 'get' && result.stdout.trim() !== '') {
       throw new NativeCredentialStoreError('invalid_response');
