@@ -34,6 +34,19 @@ const TERMINAL_MODERN_CONNECT_ERRORS = new Set<SdkErrorCode>([
   SdkErrorCode.ClientHttpUnexpectedContent,
 ]);
 
+/**
+ * agent-config: the version-negotiation probe reports an unreachable backend (connection refused,
+ * DNS, reset — classifyNetworkError sets `cause`) or an HTTP 5xx answer as EraNegotiationFailed.
+ * Those are transient: a local app (e.g. Holst) may simply start after the gateway. Treat them as
+ * retryable so the backend stays eligible for background retry instead of being failed for good.
+ */
+function isTransientNegotiationFailure(error: unknown): boolean {
+  if (!(error instanceof SdkError) || error.code !== SdkErrorCode.EraNegotiationFailed) return false;
+  const status = (error as { status?: unknown }).status;
+  if (typeof status === 'number') return status >= 500;
+  return error.cause !== undefined;
+}
+
 function isNonRetryableOAuthError(error: unknown): error is OAuthError {
   if (!(error instanceof OAuthError)) return false;
 
@@ -133,7 +146,9 @@ export class ConnectionHandler {
           error instanceof SseWireLimitError ||
           error instanceof ProtocolError ||
           error instanceof UnsupportedProtocolVersionError ||
-          (error instanceof SdkError && TERMINAL_MODERN_CONNECT_ERRORS.has(error.code))
+          (error instanceof SdkError &&
+            TERMINAL_MODERN_CONNECT_ERRORS.has(error.code) &&
+            !isTransientNegotiationFailure(error)) // agent-config
         ) {
           if (ownsReplacementCandidate) {
             await this.disposeFailedCandidate(currentClient, currentTransport as AuthProviderTransport, name);

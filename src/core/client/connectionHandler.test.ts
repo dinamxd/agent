@@ -325,6 +325,50 @@ describe('ConnectionHandler', () => {
     });
 
     it.each([
+      [
+        'an unreachable backend',
+        () => {
+          const cause = Object.assign(new Error('fetch failed'), { code: 'ECONNREFUSED' });
+          return new SdkError(
+            SdkErrorCode.EraNegotiationFailed,
+            'Version negotiation probe failed: fetch failed',
+            { cause },
+            { cause },
+          );
+        },
+      ],
+      [
+        'an HTTP 5xx probe answer',
+        () =>
+          Object.assign(new SdkError(SdkErrorCode.EraNegotiationFailed, 'Version negotiation failed: HTTP 503'), {
+            status: 503,
+          }),
+      ],
+    ])('retries a negotiation failure caused by %s and stays eligible for background retry', async (_label, make) => {
+      (mockClient.connect as unknown as MockInstance).mockRejectedValue(make());
+
+      const connectPromise = connectionHandler.connectWithRetry(mockClient as Client, mockTransport, 'late-local-app');
+      connectPromise.catch(() => {});
+      await vi.runAllTimersAsync();
+
+      await expect(connectPromise).rejects.toMatchObject({ name: 'ClientConnectionError' });
+      expect(mockClient.connect).toHaveBeenCalledTimes(CONNECTION_RETRY.MAX_ATTEMPTS);
+    });
+
+    it('keeps a 4xx negotiation answer terminal', async () => {
+      (mockClient.connect as unknown as MockInstance).mockRejectedValue(
+        Object.assign(new SdkError(SdkErrorCode.EraNegotiationFailed, 'Version negotiation failed: HTTP 404'), {
+          status: 404,
+        }),
+      );
+
+      await expect(
+        connectionHandler.connectWithRetry(mockClient as Client, mockTransport, 'modern-client'),
+      ).rejects.toMatchObject({ name: 'NonRetryableClientConnectionError' });
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
       new ProtocolError(-32_600, 'recognized modern request error'),
       new UnsupportedProtocolVersionError({ supported: ['2026-07-28'], requested: 'future' }),
     ])('does not retry recognized modern protocol error %#', async (protocolError) => {
